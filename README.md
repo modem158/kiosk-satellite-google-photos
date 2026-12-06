@@ -122,7 +122,7 @@ python3 tools/test.py
 python3 tools/build.py
 ```
 
-The build writes `dist/google-photos-screensaver-<version>.zip`. The package keeps its original ID, `google-photos-screensaver`, so existing installs and Community Plugins keep working. For local testing, install it with **Plugin Manager > Developer Tools > Install from ZIP**.
+The build writes `dist/shared-album-screensaver-month-<version>.zip`. This fork uses its own ID, `shared-album-screensaver-month`, so it installs alongside the original Shared Album Screensaver instead of replacing it. It shows up as **Shared Album Screensaver (Month Shuffle)** in Plugin Manager and **Shared Albums (Month Shuffle)** under Screensaver mode. For local testing, install it with **Plugin Manager > Developer Tools > Install from ZIP**.
 
 ## Publish
 

@@ -26,9 +26,9 @@ import me.jxl.kiosk.plugins.PluginHost;
  */
 public final class GooglePhotosPlugin implements KioskPlugin {
     static final String KEY = "photos";
-    static final String TITLE = "Shared Albums";
+    static final String TITLE = "Shared Albums (Month Shuffle)";
     // The screensaver.view value while this renderer is on screen.
-    static final String MODE = "plugin:google-photos-screensaver:" + KEY;
+    static final String MODE = "plugin:shared-album-screensaver-month:" + KEY;
     private static final String UNKNOWN = "?";
     private static final long MINUTE = 60_000L;
     /** Photos within this share of square suit either screen orientation. */
@@ -325,7 +325,7 @@ public final class GooglePhotosPlugin implements KioskPlugin {
         try {
             if (c.links.isEmpty()) {
                 status("Add a shared album link to start.", false);
-                message("Shared Album Screensaver", "Paste a shared album link in Plugin Manager > Shared Album Screensaver.");
+                message("Shared Album Screensaver", "Paste a shared album link in Plugin Manager > Shared Album Screensaver (Month Shuffle).");
                 resetAlbum();
                 return;
             }
