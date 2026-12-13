@@ -70,6 +70,29 @@ interface Http {
     /** Abandon the request in progress, from any thread. Socket reads ignore interruption. */
     default void abort() {}
 
+    /**
+     * Whether a host is on the home network, where plain http is allowed for servers people run themselves: private
+     * and link-local addresses, Tailscale's 100.64.0.0/10, this device, single-word names and local domains.
+     */
+    static boolean isLocal(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String name = host.toLowerCase(Locale.ROOT);
+        if (name.startsWith("[") && name.endsWith("]")) name = name.substring(1, name.length() - 1);
+        if (name.indexOf(':') >= 0) {
+            // IPv6: loopback, unique local fc00::/7 and link-local fe80::/10.
+            return name.equals("::1") || name.startsWith("fc") || name.startsWith("fd") || name.matches("fe[89ab].*");
+        }
+        if (name.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+            String[] octets = name.split("\\.");
+            int a = Integer.parseInt(octets[0]), b = Integer.parseInt(octets[1]);
+            return a == 10 || a == 127 || a == 192 && b == 168 || a == 172 && b >= 16 && b <= 31 || a == 169 && b == 254
+                || a == 100 && b >= 64 && b <= 127;
+        }
+        if (name.endsWith(".")) name = name.substring(0, name.length() - 1);
+        return name.indexOf('.') < 0 || name.endsWith(".local") || name.endsWith(".lan") || name.endsWith(".home")
+            || name.endsWith(".home.arpa") || name.endsWith(".internal") || name.endsWith(".localdomain");
+    }
+
     /** HttpURLConnection client. Runs only on the plugin's worker thread. */
     final class Default implements Http {
         private static final String USER_AGENT =
@@ -97,9 +120,12 @@ interface Http {
             throws IOException {
             URL url = new URL(address);
             String host = url.getHost();
+            // Plain http only when the address given was plain http on the home network, never by a redirect from https.
+            boolean plainAllowed = "http".equals(url.getProtocol()) && Http.isLocal(host);
             List<String> cookies = new ArrayList<>();
             for (int redirect = 0; ; redirect++) {
-                if (!"https".equals(url.getProtocol())) throw new IOException("Refusing a non-HTTPS address");
+                boolean plain = "http".equals(url.getProtocol()) && plainAllowed && Http.isLocal(url.getHost());
+                if (!"https".equals(url.getProtocol()) && !plain) throw new IOException("Refusing a non-HTTPS address");
                 HttpURLConnection connection = (HttpURLConnection) url.openConnection();
                 active = connection;
                 try {
@@ -128,7 +154,16 @@ interface Http {
                         connection.setFixedLengthStreamingMode(payload.length);
                         try (OutputStream out = connection.getOutputStream()) { out.write(payload); }
                     }
-                    int status = connection.getResponseCode();
+                    int status;
+                    try {
+                        status = connection.getResponseCode();
+                    } catch (IOException refused) {
+                        String message = String.valueOf(refused.getMessage());
+                        if (plain && message.toLowerCase(Locale.ROOT).contains("cleartext")) {
+                            throw new IOException("This device does not allow plain http. Use an https address for the server", refused);
+                        }
+                        throw refused;
+                    }
                     for (Map.Entry<String, List<String>> field : connection.getHeaderFields().entrySet()) {
                         if (field.getKey() != null && field.getKey().equalsIgnoreCase("Set-Cookie")) {
                             for (String value : field.getValue()) cookies.add(pair(value));

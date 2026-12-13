@@ -31,6 +31,7 @@ final class Sources {
     private final Amazon amazon;
     private final Flickr flickr;
     private final Synology synology;
+    private final Immich immich;
     // The last download, kept while it is resized or compressed to successive sizes and qualities.
     private String cachedKey;
     private byte[] cached;
@@ -47,6 +48,7 @@ final class Sources {
         amazon = new Amazon(http);
         flickr = new Flickr(http);
         synology = new Synology(http);
+        immich = new Immich(http);
     }
 
     /** The service a link belongs to. Throws IllegalArgumentException, with what to paste instead, for anything else. */
@@ -58,6 +60,11 @@ final class Sources {
             throw new IllegalArgumentException("Not a link: " + link);
         }
         String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+        // Immich runs on people's own servers, often on the home network without https.
+        if (Immich.handles(link) && !host.isEmpty()) {
+            Immich.parts(link);
+            return Album.Source.IMMICH;
+        }
         if (!"https".equalsIgnoreCase(uri.getScheme()) || host.isEmpty()) throw new IllegalArgumentException(supported(link));
         if (host.equals("photos.app.goo.gl") || host.equals("goo.gl") || host.equals("photos.google.com")) {
             Album.validate(link);
@@ -89,7 +96,7 @@ final class Sources {
 
     private static String supported(String link) {
         return "Not a supported link: " + link + ". Use a shared album link from Google Photos, OneDrive, iCloud, Dropbox, "
-            + "Amazon Photos, Flickr, Nextcloud or Synology Photos";
+            + "Amazon Photos, Flickr, Nextcloud, Synology Photos or Immich";
     }
 
     List<Album.Photo> load(String link) throws IOException {
@@ -101,6 +108,7 @@ final class Sources {
             case AMAZON: return amazon.load(link);
             case FLICKR: return flickr.load(link);
             case SYNOLOGY: return synology.load(link);
+            case IMMICH: return immich.load(link);
             default: return google.load(link);
         }
     }
@@ -132,7 +140,8 @@ final class Sources {
                 case NEXTCLOUD:
                 case DROPBOX:
                 case FLICKR:
-                case SYNOLOGY: {
+                case SYNOLOGY:
+                case IMMICH: {
                     // Fixed sizes from the service, shrunk to the screen on the device. The first, largest request is kept
                     // while smaller sizes are tried.
                     byte[] original = cache(photo.id, photo, width, height);
@@ -175,6 +184,7 @@ final class Sources {
             case DROPBOX: return dropbox.fetch(photo, width, height);
             case FLICKR: return flickr.fetch(photo, width, height);
             case SYNOLOGY: return synology.fetch(photo, width, height);
+            case IMMICH: return immich.fetch(photo, width, height);
             default: throw new IOException("No download for " + photo.source);
         }
     }

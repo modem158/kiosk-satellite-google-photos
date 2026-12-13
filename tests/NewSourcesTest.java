@@ -66,6 +66,8 @@ public final class NewSourcesTest {
         amazon();
         flickr();
         synology();
+        immich();
+        immichLinks();
         expiredReloads();
         System.out.println("NewSourcesTest passed");
     }
@@ -333,6 +335,114 @@ public final class NewSourcesTest {
         expire[0] = true;
         sources.fetch(photo, 1280, 800, 0);
         check(logins[0] == 2 && shrinker.calls.size() == 1, "An expired session signs in again once");
+    }
+
+    static void immich() throws Exception {
+        String base = "http://192.168.1.20:2283", key = "AbCdEfGhIjKlMnOpQrStUv0123456789-_xyz";
+        String link = base + "/share/" + key;
+        String album = "albumId=6f2b7c3e-0000-4000-8000-00000000a1b2&key=" + key;
+        boolean[] oldServer = {false};
+        Fake http = new Fake((method, url, body, headers) -> {
+            if (url.equals(base + "/api/shared-links/me?key=" + key)) {
+                return ok(url, "{\"id\":\"l1\",\"type\":\"ALBUM\",\"key\":\"" + key + "\",\"assets\":[],"
+                    + "\"album\":{\"id\":\"6f2b7c3e-0000-4000-8000-00000000a1b2\",\"albumName\":\"Family\"}}");
+            }
+            if (url.equals(base + "/api/timeline/buckets?" + album)) {
+                if (oldServer[0]) return new Http.Response(400, url, "{\"message\":[\"size must be one of\"]}".getBytes(StandardCharsets.UTF_8));
+                return ok(url, "[{\"timeBucket\":\"2024-12-01\",\"count\":3},{\"timeBucket\":\"2016-04-01\",\"count\":1}]");
+            }
+            if (url.equals(base + "/api/timeline/buckets?" + album + "&size=MONTH")) {
+                return ok(url, "[{\"timeBucket\":\"2016-04-01T00:00:00.000Z\",\"count\":1}]");
+            }
+            if (url.startsWith(base + "/api/timeline/bucket?" + album)) {
+                if (url.contains("2024-12-01")) {
+                    // Columns: a vertical photo in London winter time, a video, a trashed photo and a hidden motion part.
+                    return ok(url, "{\"id\":[\"a1\",\"v1\",\"t1\",\"h1\"],\"isImage\":[true,false,true,true],"
+                        + "\"isTrashed\":[false,false,true,false],\"visibility\":[\"timeline\",\"timeline\",\"timeline\",\"hidden\"],"
+                        + "\"ratio\":[0.75,1.7778,1.5,1.0],\"fileCreatedAt\":[\"2024-12-25T10:30:00\",\"2024-12-25T11:00:00\","
+                        + "\"2024-12-26T09:00:00\",\"2024-12-25T10:30:00\"],\"localOffsetHours\":[0,0,0,0],"
+                        + "\"city\":[\"London\",null,null,null],\"country\":[\"United Kingdom\",null,null,null]}");
+                }
+                // A horizontal photo taken in New York, five hours behind UTC.
+                return ok(url, "{\"id\":[\"b2\"],\"isImage\":[true],\"isTrashed\":[false],\"visibility\":[\"timeline\"],"
+                    + "\"ratio\":[1.3333],\"fileCreatedAt\":[\"2016-04-10T14:00:00\"],\"localOffsetHours\":[-5]}");
+            }
+            if (url.startsWith(base + "/api/assets/")) return new Http.Response(200, url, JPEG);
+            return new Http.Response(404, url, new byte[0]);
+        });
+        FakeShrinker shrinker = new FakeShrinker();
+        Sources sources = new Sources(http, shrinker);
+        check(Sources.sourceOf(link) == Album.Source.IMMICH, "Immich link on the home network over plain http");
+        List<Album.Photo> photos = sources.load(link);
+        check(photos.size() == 2, "Videos, trashed and hidden items are left out: " + photos.size());
+        Album.Photo vertical = photos.get(0), horizontal = photos.get(1);
+        check(vertical.width == 750 && vertical.height == 1000, "Shape from the ratio: " + vertical.width + "x" + vertical.height);
+        check(vertical.taken == 1735122600000L, "Local time at UTC+0: " + vertical.taken);
+        check(horizontal.width == 1333 && horizontal.taken == 1460314800000L, "Local time at UTC-5: " + horizontal.taken);
+        check(vertical.url.equals(base + "/api/assets/a1/thumbnail?size=preview&key=" + key), vertical.url);
+        check(vertical.id.equals("im:" + base + "/a1"), vertical.id);
+        byte[] image = sources.fetch(vertical, 1920, 1200, 0, true);
+        check(image == JPEG && shrinker.calls.isEmpty(), "The native screensaver gets Immich's preview as it is");
+        sources.fetch(horizontal, 1280, 800, 0);
+        check(shrinker.calls.size() == 1, "Web pages get it shrunk on the tablet");
+
+        // Servers before Immich 1.136 need the bucket size.
+        oldServer[0] = true;
+        List<Album.Photo> old = new Sources(http, shrinker).load(link);
+        check(old.size() == 1 && old.get(0).id.endsWith("/b2"), "Older servers: " + old.size());
+    }
+
+    static void immichLinks() throws Exception {
+        String key = "AbCdEfGhIjKlMnOpQrStUv0123456789";
+        check(Sources.sourceOf("https://photos.example.org/share/" + key) == Album.Source.IMMICH, "https Immich link");
+        check(Sources.sourceOf("http://immich.local:2283/share/" + key + "/") == Album.Source.IMMICH, "A .local name");
+        check(Sources.sourceOf("http://nas:2283/share/" + key) == Album.Source.IMMICH, "A single-word name");
+        check(Sources.sourceOf("http://100.101.102.103:2283/share/" + key) == Album.Source.IMMICH, "A Tailscale address");
+        check(Sources.sourceOf("http://[fd12::5]:2283/share/" + key) == Album.Source.IMMICH, "A private IPv6 address");
+        for (String bad : new String[] {"http://photos.example.org/share/" + key, "http://8.8.8.8/share/" + key,
+                "http://172.32.0.1/share/" + key, "http://100.128.0.1/share/" + key}) {
+            try {
+                Sources.sourceOf(bad);
+                throw new AssertionError("Plain http to a public server accepted: " + bad);
+            } catch (IllegalArgumentException expected) {
+                check(expected.getMessage().contains("home network"), expected.getMessage());
+            }
+        }
+        // Nextcloud and Synology links keep going to them.
+        check(Sources.sourceOf("https://cloud.example.org/s/AbCdEfGh1234567") == Album.Source.NEXTCLOUD, "Nextcloud /s/ link");
+        check(Sources.sourceOf("https://nas.example.org/mo/sharing/AbCdEf123") == Album.Source.SYNOLOGY, "Synology link");
+        check(Http.isLocal("192.168.0.4") && Http.isLocal("10.0.0.2") && Http.isLocal("172.16.5.5") && Http.isLocal("127.0.0.1")
+            && Http.isLocal("photos.home.arpa") && Http.isLocal("server.lan") && Http.isLocal("[::1]"), "Home network hosts");
+        check(!Http.isLocal("example.com") && !Http.isLocal("192.169.0.1") && !Http.isLocal("2001:db8::1") && !Http.isLocal(""),
+            "Public hosts");
+
+        // A link to chosen photos lists full asset records itself.
+        String base = "https://photos.example.org";
+        Fake http = new Fake((method, url, body, headers) -> {
+            if (url.equals(base + "/api/shared-links/me?key=" + key)) {
+                return ok(url, "{\"type\":\"INDIVIDUAL\",\"assets\":["
+                    + "{\"id\":\"p1\",\"type\":\"IMAGE\",\"visibility\":\"timeline\",\"isTrashed\":false,\"fileCreatedAt\":\"2023-07-01T12:00:00.000Z\","
+                    + "\"exifInfo\":{\"exifImageWidth\":4032,\"exifImageHeight\":3024,\"orientation\":\"6\",\"dateTimeOriginal\":\"2023-06-30T09:15:00.000Z\"}},"
+                    + "{\"id\":\"v2\",\"type\":\"VIDEO\",\"visibility\":\"timeline\",\"isTrashed\":false}]}");
+            }
+            return new Http.Response(401, url, "{\"message\":\"Invalid share key\"}".getBytes(StandardCharsets.UTF_8));
+        });
+        Sources sources = new Sources(http, new FakeShrinker());
+        List<Album.Photo> chosen = sources.load(base + "/share/" + key);
+        check(chosen.size() == 1 && chosen.get(0).width == 3024 && chosen.get(0).height == 4032, "Chosen photos, turned upright");
+        check(chosen.get(0).taken == 1688116500000L, "Date taken from the photo: " + chosen.get(0).taken);
+        try {
+            sources.fetch(chosen.get(0), 1920, 1200, 0, true);
+            throw new AssertionError("Refused download accepted");
+        } catch (Sources.Expired expected) {
+            check(sources.takeExpired(), "A refused photo reloads the album");
+        }
+        try {
+            new Sources(http, new FakeShrinker()).load(base + "/share/ZzZzZzZzZzZzZzZzZzZz");
+            throw new AssertionError("Bad key accepted");
+        } catch (java.io.IOException expected) {
+            check(expected.getMessage().contains("password"), expected.getMessage());
+        }
     }
 
     static void expiredReloads() throws Exception {
