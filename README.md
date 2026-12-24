@@ -94,7 +94,17 @@ The plugin subpage shows how many photos were found, or why an album could not b
 
 ### Actions
 
-**Next photo** and **Reload albums** can be assigned to gestures, the kiosk drawer or Home Assistant buttons from the plugin subpage.
+**Next photo**, **Previous photo** and **Reload albums** can be assigned to gestures, the kiosk drawer or Home Assistant buttons from the plugin subpage.
+
+## Touch and slide buttons
+
+With **Tap and swipe to change photos** on (the default), the screensaver works like Kiosk Satellite's own slideshows: tap the left or right fifth of the screen, or swipe, to go back or forward, and tap the middle to close it. Going back shows the last 50 slides exactly as they were, pairs included, and going forward again replays them before new photos come. Each step starts the photo's full time on screen again.
+
+- Kiosk Satellite after 2026.12.33, with the `host.control` permission allowed (Kiosk Satellite may ask when you update): as above.
+- Kiosk Satellite 2026.11.4 to 2026.12.33, or without `host.control`: taps on the edges and swipes still step, and a double tap closes the screensaver. A hint says so for a few seconds. In these releases two quick swipes can also close it.
+- Older versions: any touch closes the screensaver, as before.
+
+Home Assistant's **Screensaver next slide** and **Screensaver previous slide** buttons for the kiosk step through photos too, in releases after 2026.12.33.
 
 ## How it works and its limits
 

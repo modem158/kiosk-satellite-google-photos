@@ -11,6 +11,7 @@ import android.graphics.RectF;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
+import android.view.MotionEvent;
 import android.view.View;
 import me.jxl.kiosk.plugins.KsTheme;
 import me.jxl.kiosk.plugins.OverlayFactory;
@@ -34,6 +35,13 @@ final class SlideshowView extends View implements Native.Display {
     private boolean failed;
     /** Told this view's size, so the plugin knows the real shape of the area it draws in. */
     private Native.Screen screen;
+    /** The touch in progress: where and when it went down, and whether a second finger joined it. */
+    private float downX, downY;
+    private long downAt;
+    private boolean multiTouch;
+    /** Until when to show the "Double tap to close" hint, when Kiosk Satellite closes it on a double tap. */
+    private long hintUntil;
+    private static final long HINT_MS = 4000;
 
     SlideshowView(Context context, KsTheme theme) {
         super(context);
@@ -82,7 +90,46 @@ final class SlideshowView extends View implements Native.Display {
         super.onWindowVisibilityChanged(visibility);
         // Animation stops while the screen is off or the screensaver is covered, and resumes where it should be.
         visible = visibility == VISIBLE;
-        if (visible) invalidate();
+        if (visible) {
+            Native.Screen s = screen;
+            if (s != null && s.touchMode() == Native.Screen.TOUCH_TAPS) {
+                hintUntil = System.currentTimeMillis() + HINT_MS;
+                postInvalidateDelayed(HINT_MS + 100);
+            }
+            invalidate();
+        }
+    }
+
+    /**
+     * When the screensaver takes touches: a tap on the left or right fifth, or a swipe, steps through the photos, and
+     * a tap in the middle closes the screensaver when the plugin handles every touch. Two-finger touches are left
+     * alone. Kiosk Satellite never sends touches when it keeps them.
+     */
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        Native.Screen s = screen;
+        if (s == null || s.touchMode() == Native.Screen.TOUCH_NONE) return super.onTouchEvent(event);
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = event.getX();
+                downY = event.getY();
+                downAt = event.getEventTime();
+                multiTouch = false;
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                multiTouch = true;
+                break;
+            case MotionEvent.ACTION_UP:
+                if (!multiTouch) {
+                    float density = getResources().getDisplayMetrics().density;
+                    s.touched(Touches.classify(downX, downY, event.getX(), event.getY(), event.getEventTime() - downAt,
+                        getWidth(), getHeight(), density, s.touchMode() == Native.Screen.TOUCH_ALL));
+                }
+                break;
+            default:
+                break;
+        }
+        return true;
     }
 
     /**
@@ -125,6 +172,7 @@ final class SlideshowView extends View implements Native.Display {
             animating = true;
         }
         drawLayer(canvas, current.current, style, background, (int) Math.round(255 * shown), now, width, height);
+        drawHint(canvas, now, width, height);
         // Redraw each frame only while something moves: a fade, or a zoom that has not reached its end.
         if (style.zoom && now - current.current.start < zoomMillis(style)) animating = true;
         if (animating && visible) postInvalidateOnAnimation();
@@ -192,6 +240,21 @@ final class SlideshowView extends View implements Native.Display {
         photoPaint.setAlpha(alpha);
         canvas.drawBitmap(picture.bitmap, null, rect, photoPaint);
         canvas.restore();
+    }
+
+    /** "Double tap to close" at the bottom for a few seconds, since Kiosk Satellite draws no hint of its own. */
+    private void drawHint(Canvas canvas, long now, int width, int height) {
+        long left = hintUntil - now;
+        if (left <= 0) return;
+        float unit = Math.min(width, height) / 100f;
+        captionPaint.setTextSize(2.6f * unit);
+        captionPaint.setShadowLayer(1.5f * unit, 0, 0, Color.BLACK);
+        // Fades out over its last second.
+        captionPaint.setAlpha((int) (217 * Math.min(1, left / 1000.0)));
+        String hint = "Double tap to close";
+        float textWidth = captionPaint.measureText(hint);
+        canvas.drawText(hint, (width - textWidth) / 2, height - 3 * unit - captionPaint.descent(), captionPaint);
+        if (left < 1000 && visible) postInvalidateOnAnimation();
     }
 
     /** The photo scaled to cover the area, cropped around focusY: 0 keeps the top, 50 the middle. */
