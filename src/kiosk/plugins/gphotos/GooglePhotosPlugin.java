@@ -74,6 +74,8 @@ public final class GooglePhotosPlugin implements KioskPlugin {
         final boolean pairByDate;
         /** Color of the line between paired photos. */
         final String divider;
+        /** Tap the edges or swipe to step through photos, and tap the middle to close. */
+        final boolean touch;
 
         Config(Map<String, Object> settings) {
             links = String.join(" ", Album.links(string(settings.get("albumLinks"), "")));
@@ -100,6 +102,7 @@ public final class GooglePhotosPlugin implements KioskPlugin {
             pairPortraits = !Boolean.FALSE.equals(settings.get("pairPortraits"));
             pairByDate = !PAIR_RANDOM.equals(settings.get("pairBy"));
             divider = string(settings.get("pairLineColor"), "#FFFFFF");
+            touch = !Boolean.FALSE.equals(settings.get("touchNavigation"));
         }
 
         Slides.Style style() {
@@ -113,7 +116,7 @@ public final class GooglePhotosPlugin implements KioskPlugin {
 
         private String key() {
             return links + "|" + refreshMs + "|" + matchOrientation + "|" + intervalMs + "|" + shuffle + "|" + monthWeight + "|" + fadeSeconds + "|" + zoom + "|"
-                + zoomAmount + "|" + focusY + "|" + background + "|" + pairByDate + "|" + divider + "|" + date + "|" + sizing();
+                + zoomAmount + "|" + focusY + "|" + background + "|" + pairByDate + "|" + divider + "|" + touch + "|" + date + "|" + sizing();
         }
 
         @Override public boolean equals(Object other) { return other instanceof Config && key().equals(((Config) other).key()); }
@@ -165,6 +168,16 @@ public final class GooglePhotosPlugin implements KioskPlugin {
     private String bagFor;
     private int position = -1;
     private String lastPhotoId;
+    /**
+     * Recent slides, oldest first, each its photo or its pair's two photos, so stepping back shows what was there.
+     * historyIndex is the one on screen. Stepping forward from an earlier one replays the later ones first.
+     */
+    private final List<Album.Photo[]> history = new ArrayList<>();
+    private int historyIndex = -1;
+    static final int HISTORY = 50;
+    /** Whether the view was last published taking touches, or null before it was published. */
+    private Boolean publishedTouch;
+    private SlideshowView.Factory factory;
     private Slides.Frame shown;
     private long shownAt;
     private Album.Photo prefetchedPhoto;
@@ -219,12 +232,23 @@ public final class GooglePhotosPlugin implements KioskPlugin {
         }
         // Kiosk Satellite 2026.10.35 and later draw a native view, with no page size limit. Older versions refuse it,
         // and the plugin falls back to HTML pages. Either way the mode is listed right away under the same key.
+        factory = new SlideshowView.Factory(screen);
+        publishView(host, new Config(settings).touch);
+        // Home Assistant's Screensaver next slide and previous slide buttons step the slideshow. Kiosk Satellite
+        // releases up to 2026.12.33 do not have the event.
         try {
-            host.publishScreensaverView(KEY, TITLE, new SlideshowView.Factory(screen));
-            nativeMode = true;
-        } catch (UnsupportedOperationException | LinkageError olderHost) {
-            nativeMode = false;
+            host.subscribe("screensaver.slide");
+        } catch (RuntimeException | LinkageError olderHost) {
+            host.log("Slide buttons unavailable: " + olderHost.getMessage());
         }
+        screen.onTouch(action -> {
+            switch (action) {
+                case PREVIOUS: schedule(0, -1); break;
+                case NEXT: schedule(0, 1); break;
+                case CLOSE: close(); break;
+                default: break;
+            }
+        });
         // The view's own size is what is really drawn, so a change of orientation there replaces a pair at once.
         screen.onResize(() -> {
             int[] size = screenSize();
@@ -236,6 +260,53 @@ public final class GooglePhotosPlugin implements KioskPlugin {
         });
         message("Loading photos...", null);
         configure(settings);
+    }
+
+    /**
+     * Registers the native view, taking touches when wanted. The newest Kiosk Satellite lets the plugin handle every
+     * touch and close the screensaver itself. Releases up to 2026.12.33 give single taps and swipes while a double tap
+     * closes it, and older ones keep touches. Without native screensavers at all, the plugin falls back to HTML pages.
+     */
+    private void publishView(PluginHost host, boolean touch) {
+        publishedTouch = touch;
+        if (touch) {
+            try {
+                host.publishScreensaverView(KEY, TITLE, factory, true, false, true);
+                screen.touchMode(Native.Screen.TOUCH_ALL);
+                nativeMode = true;
+                return;
+            } catch (UnsupportedOperationException | IllegalStateException | IllegalArgumentException | LinkageError older) {
+                // Without host.control, or before 2026.12.34: Kiosk Satellite closes it on a double tap.
+            }
+            try {
+                host.publishScreensaverView(KEY, TITLE, factory, true);
+                screen.touchMode(Native.Screen.TOUCH_TAPS);
+                nativeMode = true;
+                return;
+            } catch (UnsupportedOperationException | LinkageError older) {
+                // Before 2026.11.4: touches stay with Kiosk Satellite.
+            }
+        }
+        try {
+            host.publishScreensaverView(KEY, TITLE, factory);
+            screen.touchMode(Native.Screen.TOUCH_NONE);
+            nativeMode = true;
+        } catch (UnsupportedOperationException | LinkageError olderHost) {
+            nativeMode = false;
+        }
+    }
+
+    /** Closes the screensaver after a tap in the middle, when the plugin handles every touch. */
+    private void close() {
+        PluginHost h = host;
+        if (h == null || stopped) return;
+        try {
+            h.executeCommand("stopScreensaver", Collections.<String, Object>emptyMap(), (ok, data, error) -> {
+                if (!ok) h.log("Could not close the screensaver: " + error);
+            });
+        } catch (RuntimeException unavailable) {
+            h.log("Could not close the screensaver: " + unavailable.getMessage());
+        }
     }
 
     /** The screen size, read again each time the screensaver starts since the kiosk may have been turned. */
@@ -260,13 +331,16 @@ public final class GooglePhotosPlugin implements KioskPlugin {
         Config next = new Config(settings);
         if (next.equals(config)) return;
         config = next;
+        PluginHost h = host;
+        if (h != null && nativeMode && publishedTouch != null && next.touch != publishedTouch) publishView(h, next.touch);
         schedule(0, false);
     }
 
     @Override
     public void execute(String command, Map<String, Object> arguments) {
-        if ("next".equals(command)) schedule(0, true);
-        else if ("reload".equals(command)) worker.execute(() -> { loadedLinks = null; run(false, currentGeneration()); });
+        if ("next".equals(command)) schedule(0, 1);
+        else if ("previous".equals(command)) schedule(0, -1);
+        else if ("reload".equals(command)) worker.execute(() -> { loadedLinks = null; run(0, currentGeneration()); });
         else throw new IllegalArgumentException("Unknown command: " + command);
     }
 
@@ -288,6 +362,8 @@ public final class GooglePhotosPlugin implements KioskPlugin {
             Object shown = payload.get("view");
             view = shown instanceof String ? (String) shown : null;
             update();
+        } else if ("ks.screensaver.slide".equals(event)) {
+            schedule(0, "previous".equals(payload.get("direction")) ? -1 : 1);
         } else if ("ks.screen.state".equals(event)) {
             boolean on = !Boolean.FALSE.equals(payload.get("on"));
             if (on == screenOn) return;
@@ -325,11 +401,14 @@ public final class GooglePhotosPlugin implements KioskPlugin {
     }
 
     /** Replace any pending run. Each run reschedules itself unless something scheduled over it meanwhile. */
-    private synchronized void schedule(long delayMs, boolean advance) {
+    private void schedule(long delayMs, boolean advance) { schedule(delayMs, advance ? 1 : 0); }
+
+    /** Step 1 moves on, -1 steps back through recent slides, 0 redraws. */
+    private synchronized void schedule(long delayMs, int step) {
         if (stopped || worker == null) return;
         if (pending != null) pending.cancel(false);
         int mine = ++generation;
-        pending = worker.schedule(() -> run(advance, mine), Math.max(0, delayMs), TimeUnit.MILLISECONDS);
+        pending = worker.schedule(() -> run(step, mine), Math.max(0, delayMs), TimeUnit.MILLISECONDS);
     }
 
     private synchronized void cancel() {
@@ -343,7 +422,7 @@ public final class GooglePhotosPlugin implements KioskPlugin {
     private synchronized boolean latest(int mine) { return mine == generation; }
 
     /** Worker thread. Load the albums when needed, then show the next photo or redraw the current one. */
-    private void run(boolean advance, int mine) {
+    private void run(int step, int mine) {
         Config c = config;
         if (stopped || c == null) return;
         long retry = -1;
@@ -357,11 +436,14 @@ public final class GooglePhotosPlugin implements KioskPlugin {
             // Expired download addresses come back fresh with the album.
             if (sources.takeExpired()) loadedAt = 0;
             boolean changed = !c.links.equals(loadedLinks) || photos.isEmpty();
-            if (changed) load(c);
+            if (changed) { load(c); clearHistory(); }
             else if (System.currentTimeMillis() - loadedAt > c.refreshMs) refresh(c);
+            boolean unsuited = shown == null || !suits(shown.photo(), wanted(c))
+                || shown instanceof Native.Pair && (!pairing(c) || ((Native.Pair) shown).stacked != stacking());
+            // Stepping back, or forward again after that, goes through recent slides first.
+            if (!changed && !unsuited && (step < 0 || step > 0 && historyIndex < history.size() - 1)) step(c, step);
             // A different album, or a photo that no longer suits the screen, is replaced right away.
-            if (advance || changed || shown == null || !suits(shown.photo(), wanted(c))
-                || shown instanceof Native.Pair && (!pairing(c) || ((Native.Pair) shown).stacked != stacking())) showNext(c);
+            else if (step > 0 || changed || unsuited) showNext(c);
             else redraw(c);
             publishStatus(c);
             failures = 0;
@@ -439,6 +521,14 @@ public final class GooglePhotosPlugin implements KioskPlugin {
             }
         }
         if (image == null) throw error != null ? error : new IOException("No photo could be downloaded");
+        display(c, image);
+        lastPhotoId = photo.id;
+        remember(image);
+        prefetch(c);
+    }
+
+    /** Crossfades to a slide. */
+    private void display(Config c, Slides.Frame image) {
         long now = System.currentTimeMillis();
         if (nativeMode) {
             Native.Layer previous = shown == null ? null : layer(shown, shownAt, c);
@@ -450,8 +540,60 @@ public final class GooglePhotosPlugin implements KioskPlugin {
         shown = image;
         shownAt = now;
         showing = true;
-        lastPhotoId = photo.id;
-        prefetch(c);
+    }
+
+    /** Adds a new slide to the history, dropping any later ones left from stepping back, and the oldest past the limit. */
+    private void remember(Slides.Frame image) {
+        while (history.size() > historyIndex + 1) history.remove(history.size() - 1);
+        if (image instanceof Native.Pair) {
+            Native.Pair pair = (Native.Pair) image;
+            history.add(new Album.Photo[] {pair.first.photo, pair.second.photo});
+        } else {
+            history.add(new Album.Photo[] {image.photo()});
+        }
+        while (history.size() > HISTORY) history.remove(0);
+        historyIndex = history.size() - 1;
+    }
+
+    private void clearHistory() {
+        history.clear();
+        historyIndex = -1;
+    }
+
+    /**
+     * Shows the slide before or after the current one in the history, downloading it again. A pair that no longer
+     * suits the screen shows its first photo alone. A slide whose photo is gone is dropped and the step tried again,
+     * and stepping forward past the newest moves on to a new slide.
+     */
+    private void step(Config c, int direction) throws IOException {
+        while (true) {
+            int target = historyIndex + (direction < 0 ? -1 : 1);
+            if (target < 0) { redraw(c); return; }
+            if (target >= history.size()) { showNext(c); return; }
+            Album.Photo[] entry = history.get(target);
+            Slides.Frame image;
+            try {
+                image = recall(entry, c);
+            } catch (IOException | IllegalArgumentException gone) {
+                history.remove(target);
+                if (target < historyIndex) historyIndex--;
+                continue;
+            }
+            display(c, image);
+            historyIndex = target;
+            return;
+        }
+    }
+
+    private Slides.Frame recall(Album.Photo[] entry, Config c) throws IOException {
+        boolean tall = !stacking();
+        if (entry.length == 2 && pairing(c) && Pairs.shaped(entry[0], tall) && Pairs.shaped(entry[1], tall)) {
+            int[] half = halfBox(c);
+            Slides.Frame first = download(entry[0], c, half, halfFit(entry[0], c));
+            Slides.Frame second = download(entry[1], c, half, halfFit(entry[1], c));
+            return new Native.Pair((Native.Picture) first, (Native.Picture) second, stacking());
+        }
+        return download(entry[0], c);
     }
 
     /** Applies display settings to the current photo without moving on. */
@@ -773,6 +915,7 @@ public final class GooglePhotosPlugin implements KioskPlugin {
         shown = null;
         showing = false;
         clearPrefetch();
+        clearHistory();
     }
 
     private void clearPrefetch() {

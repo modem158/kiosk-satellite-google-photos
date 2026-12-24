@@ -132,8 +132,32 @@ final class Native {
 
     /** Keeps the latest scene and passes it to every view on display, including ones created later. Thread safe. */
     static final class Screen {
+        /** Touches stay with Kiosk Satellite. */
+        static final int TOUCH_NONE = 0;
+        /** Single taps and swipes reach the view, and Kiosk Satellite closes the screensaver on a double tap. */
+        static final int TOUCH_TAPS = 1;
+        /** Every touch reaches the view, and the plugin closes the screensaver on a tap in the middle. */
+        static final int TOUCH_ALL = 2;
+
+        /** Receives what a touch on the view meant. */
+        interface Touch { void touched(Touches.Action action); }
+
         private final List<Display> displays = new CopyOnWriteArrayList<>();
         private volatile Scene scene;
+        private volatile int touchMode;
+        private volatile Touch touchListener;
+
+        void touchMode(int mode) { touchMode = mode; }
+
+        int touchMode() { return touchMode; }
+
+        void onTouch(Touch listener) { touchListener = listener; }
+
+        /** From the view, on the main thread. */
+        void touched(Touches.Action action) {
+            Touch listener = touchListener;
+            if (listener != null && action != Touches.Action.NONE && touchMode != TOUCH_NONE) listener.touched(action);
+        }
         private volatile int width;
         private volatile int height;
         private volatile Runnable resizeListener;

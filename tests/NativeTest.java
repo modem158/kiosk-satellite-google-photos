@@ -93,6 +93,149 @@ public final class NativeTest {
         @Override public void log(String message) {}
     }
 
+    /**
+     * A Kiosk Satellite build that gives screensaver views their touches. With closesWorks false it is a release up
+     * to 2026.12.33, or the plugin lacks host.control, so the six-argument call is refused.
+     */
+    static class TouchHost extends Host {
+        final boolean closesWorks;
+        volatile String published;
+        final List<String> commands = new CopyOnWriteArrayList<>();
+        final List<String> subscribed = new CopyOnWriteArrayList<>();
+        TouchHost(boolean closesWorks) { this.closesWorks = closesWorks; }
+        @Override public void publishScreensaverView(String key, String title, OverlayFactory factory) {
+            super.publishScreensaverView(key, title, factory);
+            published = "plain";
+        }
+        @Override public void publishScreensaverView(String key, String title, OverlayFactory factory, boolean touch) {
+            super.publishScreensaverView(key, title, factory);
+            published = touch ? "taps" : "plain";
+        }
+        @Override public void publishScreensaverView(String key, String title, OverlayFactory factory, boolean touch,
+                                                     boolean alarms, boolean closes) {
+            if (!closesWorks) throw new IllegalStateException("host.control is not declared");
+            check(touch && !alarms && closes, "Every touch, no alarms");
+            super.publishScreensaverView(key, title, factory);
+            published = "all";
+        }
+        @Override public void subscribe(String event) { subscribed.add(event); }
+        @Override public void executeCommand(String command, Map<String, Object> arguments, CommandCallback callback) {
+            commands.add(command);
+            super.executeCommand(command, arguments, callback);
+        }
+    }
+
+    static void touchesClassify() {
+        int w = 1920, h = 1200;
+        float d = 2;
+        check(Touches.classify(100, 600, 102, 601, 120, w, h, d, true) == Touches.Action.PREVIOUS, "Tap on the left fifth");
+        check(Touches.classify(1850, 600, 1849, 598, 120, w, h, d, true) == Touches.Action.NEXT, "Tap on the right fifth");
+        check(Touches.classify(960, 600, 960, 600, 120, w, h, d, true) == Touches.Action.CLOSE, "Tap in the middle closes");
+        check(Touches.classify(960, 600, 960, 600, 120, w, h, d, false) == Touches.Action.NONE, "Unless a double tap closes it");
+        check(Touches.classify(100, 600, 100, 600, 900, w, h, d, true) == Touches.Action.NONE, "A long press is not a tap");
+        check(Touches.classify(1400, 600, 900, 640, 250, w, h, d, true) == Touches.Action.NEXT, "Swipe left: next");
+        check(Touches.classify(500, 600, 1000, 560, 250, w, h, d, true) == Touches.Action.PREVIOUS, "Swipe right: previous");
+        check(Touches.classify(960, 300, 1000, 900, 250, w, h, d, true) == Touches.Action.NONE, "A vertical swipe does nothing");
+        check(Touches.classify(960, 600, 1060, 600, 250, w, h, d, true) == Touches.Action.NONE, "Too short for a swipe");
+        check(Touches.classify(1400, 600, 900, 600, 3000, w, h, d, true) == Touches.Action.NONE, "Too slow for a swipe");
+        // A swipe that ends on an edge is still a swipe, not a tap there.
+        check(Touches.classify(1000, 600, 200, 600, 300, w, h, d, true) == Touches.Action.NEXT, "Swipe ending on the left edge");
+    }
+
+    static String showing(Recorder view) { return view.last().current.picture.photo.id; }
+
+    static void step(Recorder view, Runnable action) throws Exception {
+        int before = view.scenes.size();
+        action.run();
+        await(() -> view.scenes.size() > before, "Slide after a step");
+    }
+
+    static void touchNavigation() throws Exception {
+        FakeHttp http = new FakeHttp();
+        TouchHost host = new TouchHost(true);
+        GooglePhotosPlugin plugin = new GooglePhotosPlugin(http, new SourcesTest.FakeShrinker(), new FakeDecoder());
+        try {
+            plugin.start(host, settings(SHORT));
+            check("all".equals(host.published), "Newest Kiosk Satellite: every touch goes to the view: " + host.published);
+            check(host.subscribed.contains("screensaver.slide"), "Slide buttons subscribed: " + host.subscribed);
+            Native.Screen screen = screenOf(host.factory);
+            check(screen.touchMode() == Native.Screen.TOUCH_ALL, "Touch mode: all");
+            Recorder view = new Recorder();
+            screen.attach(view);
+            await(() -> view.last() != null && !view.last().isMessage(), "First slide shown");
+            List<String> seen = new ArrayList<>();
+            seen.add(showing(view));
+            for (int i = 0; i < 3; i++) {
+                step(view, () -> plugin.execute("next", Collections.<String, Object>emptyMap()));
+                seen.add(showing(view));
+            }
+            // Back by touch, by Home Assistant's button and by the command.
+            step(view, () -> screen.touched(Touches.Action.PREVIOUS));
+            check(showing(view).equals(seen.get(2)), "Back one by touch: " + seen + " " + showing(view));
+            Map<String, Object> previous = new HashMap<>();
+            previous.put("direction", "previous");
+            step(view, () -> { try { plugin.onEvent("ks.screensaver.slide", previous); } catch (Exception e) { throw new RuntimeException(e); } });
+            check(showing(view).equals(seen.get(1)), "Back one by the slide button");
+            step(view, () -> plugin.execute("previous", Collections.<String, Object>emptyMap()));
+            check(showing(view).equals(seen.get(0)), "Back one by the command");
+            // Nothing before the first: it stays.
+            step(view, () -> screen.touched(Touches.Action.PREVIOUS));
+            check(showing(view).equals(seen.get(0)), "Stays on the oldest slide");
+            // Forward replays the same slides before new ones.
+            Map<String, Object> next = new HashMap<>();
+            next.put("direction", "next");
+            step(view, () -> screen.touched(Touches.Action.NEXT));
+            check(showing(view).equals(seen.get(1)), "Forward replays by touch");
+            step(view, () -> { try { plugin.onEvent("ks.screensaver.slide", next); } catch (Exception e) { throw new RuntimeException(e); } });
+            check(showing(view).equals(seen.get(2)), "Forward replays by the slide button");
+            step(view, () -> plugin.execute("next", Collections.<String, Object>emptyMap()));
+            check(showing(view).equals(seen.get(3)), "Forward replays by the command");
+            int before = view.scenes.size();
+            step(view, () -> screen.touched(Touches.Action.NEXT));
+            check(view.scenes.size() > before, "Past the newest, a new slide");
+            // A tap in the middle closes the screensaver.
+            screen.touched(Touches.Action.CLOSE);
+            await(() -> host.commands.contains("stopScreensaver"), "Closed with stopScreensaver: " + host.commands);
+            // Turning the setting off hands touches back to Kiosk Satellite.
+            Map<String, Object> off = settings(SHORT);
+            off.put("touchNavigation", false);
+            plugin.configure(off);
+            check("plain".equals(host.published) && screen.touchMode() == Native.Screen.TOUCH_NONE, "Touch off: " + host.published);
+        } finally {
+            plugin.stop();
+        }
+    }
+
+    static void touchFallbacks() throws Exception {
+        // Releases up to 2026.12.33, or no host.control: taps and swipes, and a double tap closes it.
+        TouchHost taps = new TouchHost(false);
+        GooglePhotosPlugin plugin = new GooglePhotosPlugin(new FakeHttp(), new SourcesTest.FakeShrinker(), new FakeDecoder());
+        try {
+            plugin.start(taps, settings(SHORT));
+            check("taps".equals(taps.published), "Falls back to taps: " + taps.published);
+            check(screenOf(taps.factory).touchMode() == Native.Screen.TOUCH_TAPS, "Touch mode: taps");
+        } finally {
+            plugin.stop();
+        }
+        // Before 2026.11.4: touches stay with Kiosk Satellite, and touch actions are ignored.
+        Host old = new Host();
+        plugin = new GooglePhotosPlugin(new FakeHttp(), new SourcesTest.FakeShrinker(), new FakeDecoder());
+        try {
+            plugin.start(old, settings(SHORT));
+            Native.Screen screen = screenOf(old.factory);
+            check(screen.touchMode() == Native.Screen.TOUCH_NONE, "Older Kiosk Satellite keeps touches");
+            Recorder view = new Recorder();
+            screen.attach(view);
+            await(() -> view.last() != null && !view.last().isMessage(), "First slide shown");
+            int before = view.scenes.size();
+            screen.touched(Touches.Action.NEXT);
+            Thread.sleep(300);
+            check(view.scenes.size() == before, "No step without touch");
+        } finally {
+            plugin.stop();
+        }
+    }
+
     /** A Kiosk Satellite build from before native screensavers, whose interface lacks the method. */
     static final class OldHost extends Host {
         @Override public void publishScreensaverView(String key, String title, OverlayFactory factory) {
@@ -126,6 +269,9 @@ public final class NativeTest {
         nativeSlideshow();
         portraitPairs();
         stackedPairs();
+        touchesClassify();
+        touchNavigation();
+        touchFallbacks();
         viewSizeDecides();
         fallbackOnOlderHosts();
         screenKeepsLatestScene();

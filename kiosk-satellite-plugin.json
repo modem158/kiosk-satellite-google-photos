@@ -12,7 +12,8 @@
   "icon": "icon.png",
   "capabilities": [
     "screensaver",
-    "host.read"
+    "host.read",
+    "host.control"
   ],
   "settings": [
     {
@@ -256,6 +257,14 @@
       "description": "Photos download at your screen size up to this limit on the long side. Choose 2560 px for a large, sharp screen."
     },
     {
+      "key": "touchNavigation",
+      "type": "boolean",
+      "title": "Tap and swipe to change photos",
+      "default": true,
+      "group": "Display",
+      "description": "Tap the left or right edge, or swipe, to go back or forward through photos, and tap the middle to close the screensaver. On Kiosk Satellite 2026.11.4 to 2026.12.33, or without the host.control permission, a double tap closes it instead. Older versions close it on any touch. Home Assistant's Screensaver next slide and previous slide buttons step through photos either way, on newer versions."
+    },
+    {
       "key": "oversize",
       "type": "select",
       "title": "When a photo is too large",
@@ -272,6 +281,10 @@
     {
       "id": "next",
       "title": "Next photo"
+    },
+    {
+      "id": "previous",
+      "title": "Previous photo"
     },
     {
       "id": "reload",
